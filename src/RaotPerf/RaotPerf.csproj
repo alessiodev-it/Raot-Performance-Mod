@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>RaotPerf</AssemblyName>
+    <RootNamespace>RaotPerf</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DebugType>none</DebugType>
+    <NoWarn>CS0436;CS0618</NoWarn>
+    <!-- Game folder that holds BepInEx; pass -p:RaotDir=... or set RAOT_DIR. -->
+    <RaotDir Condition="'$(RaotDir)'==''">$(RAOT_DIR)</RaotDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Reference Include="$(RaotDir)/BepInEx/core/*.dll" />
+    <Reference Include="$(RaotDir)/BepInEx/interop/*.dll" />
+  </ItemGroup>
+</Project>

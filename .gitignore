@@ -1,0 +1,6 @@
+bin/
+obj/
+src/RaotPerf/bin/
+src/RaotPerf/obj/
+src/RaotPerfNative/*.so
+.ws.json

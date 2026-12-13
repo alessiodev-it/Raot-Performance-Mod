@@ -1,0 +1,314 @@
+diff --git a/Il2CppInterop.Runtime/Injection/ElfSymbols.cs b/Il2CppInterop.Runtime/Injection/ElfSymbols.cs
+new file mode 100644
+index 0000000..88f02c5
+--- /dev/null
++++ b/Il2CppInterop.Runtime/Injection/ElfSymbols.cs
+@@ -0,0 +1,135 @@
++using System;
++using System.IO;
++using System.Text;
++
++namespace Il2CppInterop.Runtime.Injection
++{
++    /// <summary>
++    ///     Minimal ELF64 symbol lookup for the IL2CPP game assembly.
++    ///     IL2CPP keeps its internal symbols in .symtab, so on unstripped Linux builds a hook target can be resolved by
++    ///     name instead of by walking the machine code.
++    /// </summary>
++    internal static class ElfSymbols
++    {
++        private const uint ElfMagic = 0x464C457F;
++        private const int SectionHeaderSize = 64;
++        private const int SymbolEntrySize = 24;
++
++        /// <summary>
++        ///     Returns the address of the first defined function whose name contains <paramref name="nameContains" />, or
++        ///     IntPtr.Zero when the file is stripped or the name is missing.
++        /// </summary>
++        public static IntPtr FindFunction(string modulePath, IntPtr moduleBase, string nameContains)
++        {
++            try
++            {
++                return FindFunctionUnsafe(modulePath, moduleBase, nameContains);
++            }
++            catch (Exception)
++            {
++                return IntPtr.Zero;
++            }
++        }
++
++        private static IntPtr FindFunctionUnsafe(string modulePath, IntPtr moduleBase, string nameContains)
++        {
++            if (string.IsNullOrEmpty(modulePath) || !File.Exists(modulePath)) return IntPtr.Zero;
++
++            using var stream = new FileStream(modulePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16);
++            using var reader = new BinaryReader(stream, Encoding.ASCII, true);
++
++            if (stream.Length < 64 || reader.ReadUInt32() != ElfMagic) return IntPtr.Zero;
++            stream.Position = 4;
++            if (reader.ReadByte() != 2) return IntPtr.Zero; // ELFCLASS64
++            stream.Position = 0x28;
++            long sectionTableOffset = reader.ReadInt64();
++            stream.Position = 0x3A;
++            int sectionEntrySize = reader.ReadUInt16();
++            int sectionCount = reader.ReadUInt16();
++            if (sectionTableOffset <= 0 || sectionEntrySize != SectionHeaderSize || sectionCount <= 0) return IntPtr.Zero;
++
++            stream.Position = sectionTableOffset;
++            var sectionHeaders = reader.ReadBytes(sectionEntrySize * sectionCount);
++
++            long symbolTableOffset = 0, symbolTableSize = 0, symbolEntrySize = 0;
++            long stringTableOffset = 0, stringTableSize = 0;
++            int symbolStringTableIndex = -1;
++
++            for (int i = 0; i < sectionCount; i++)
++            {
++                int at = i * SectionHeaderSize;
++                if (BitConverter.ToUInt32(sectionHeaders, at + 4) != 2) continue; // SHT_SYMTAB
++
++                symbolTableOffset = BitConverter.ToInt64(sectionHeaders, at + 24);
++                symbolTableSize = BitConverter.ToInt64(sectionHeaders, at + 32);
++                symbolEntrySize = BitConverter.ToInt64(sectionHeaders, at + 56);
++                symbolStringTableIndex = BitConverter.ToInt32(sectionHeaders, at + 40);
++                break;
++            }
++
++            if (symbolTableOffset <= 0 || symbolEntrySize != SymbolEntrySize) return IntPtr.Zero;
++            if (symbolStringTableIndex < 0 || symbolStringTableIndex >= sectionCount) return IntPtr.Zero;
++
++            int stringHeader = symbolStringTableIndex * SectionHeaderSize;
++            stringTableOffset = BitConverter.ToInt64(sectionHeaders, stringHeader + 24);
++            stringTableSize = BitConverter.ToInt64(sectionHeaders, stringHeader + 32);
++            if (stringTableOffset <= 0) return IntPtr.Zero;
++
++            stream.Position = stringTableOffset;
++            byte[] strings = reader.ReadBytes((int)stringTableSize);
++            int nameOffset = FindNameOffset(strings, nameContains);
++            if (nameOffset < 0) return IntPtr.Zero;
++
++            // The string table entry must be the complete name, but the lookup above is a substring match.
++            if (nameOffset > 0 && strings[nameOffset - 1] != 0) return IntPtr.Zero;
++
++            stream.Position = symbolTableOffset;
++            const int chunkEntries = 1 << 16;
++            var chunk = new byte[chunkEntries * SymbolEntrySize];
++            long remaining = symbolTableSize / SymbolEntrySize;
++
++            // Streams the symbol table: it can hold millions of entries on a big game assembly.
++            while (remaining > 0)
++            {
++                int entries = (int)Math.Min(remaining, chunkEntries);
++                int read = stream.Read(chunk, 0, entries * SymbolEntrySize);
++                if (read < entries * SymbolEntrySize) return IntPtr.Zero;
++
++                for (int i = 0; i < entries; i++)
++                {
++                    int at = i * SymbolEntrySize;
++                    if (BitConverter.ToInt32(chunk, at) != nameOffset) continue;
++                    ushort sectionIndex = BitConverter.ToUInt16(chunk, at + 6);
++                    if (sectionIndex == 0) continue; // SHN_UNDEF
++
++                    long value = BitConverter.ToInt64(chunk, at + 8);
++                    if (value <= 0) continue;
++
++                    return new IntPtr(moduleBase.ToInt64() + value);
++                }
++
++                remaining -= entries;
++            }
++
++            return IntPtr.Zero;
++        }
++
++        private static int FindNameOffset(byte[] strings, string name)
++        {
++            byte[] needle = Encoding.ASCII.GetBytes(name);
++            for (int i = 0; i <= strings.Length - needle.Length; i++)
++            {
++                int j = 0;
++                while (j < needle.Length && strings[i + j] == needle[j]) j++;
++                if (j == needle.Length)
++                {
++                    int start = i;
++                    while (start > 0 && strings[start - 1] != 0) start--;
++                    return start;
++                }
++            }
++
++            return -1;
++        }
++    }
++}
+diff --git a/Il2CppInterop.Runtime/Injection/Hooks/Class_GetFieldDefaultValue_Hook.cs b/Il2CppInterop.Runtime/Injection/Hooks/Class_GetFieldDefaultValue_Hook.cs
+index cf06db2..28e8159 100644
+--- a/Il2CppInterop.Runtime/Injection/Hooks/Class_GetFieldDefaultValue_Hook.cs
++++ b/Il2CppInterop.Runtime/Injection/Hooks/Class_GetFieldDefaultValue_Hook.cs
+@@ -1,6 +1,7 @@
+ ﻿using System;
+ using System.Linq;
+ using System.Runtime.InteropServices;
++using Iced.Intel;
+ using Il2CppInterop.Common;
+ using Il2CppInterop.Common.Extensions;
+ using Il2CppInterop.Common.XrefScans;
+@@ -130,11 +131,66 @@ namespace Il2CppInterop.Runtime.Injection.Hooks
+ 
+                 if (getStaticFieldValueInternalTargets.Length == 0) return FindClassGetFieldDefaultValueXref(true);
+ 
++                // Clang lays the literal-field branch out as Class::GetDefaultFieldValue(field, &type) followed by
++                // BlobReader::GetConstantValueFromBlob, so the position-based choice below picks the wrong call.
++                // The call that receives the address of a stack slot (the 'type' out parameter) is the one we want.
++                if (!OperatingSystem.IsWindows())
++                {
++                    var callWithOutArgument = FindCallWithStackAddressInSecondArgument(getStaticFieldValueInternal);
++                    if (callWithOutArgument != 0)
++                        return callWithOutArgument;
++                }
++
+                 classGetDefaultFieldValue = getStaticFieldValueInternalTargets.Length == 3 ? getStaticFieldValueInternalTargets.Last() : getStaticFieldValueInternalTargets.First();
+             }
+             return classGetDefaultFieldValue;
+         }
+ 
++        /// <summary>
++        /// The target of the only direct call in <paramref name="function"/> (up to its first return) whose second
++        /// System V argument (rsi) was just set to the address of a stack slot (lea or mov from rsp/rbp); 0 if there is none or more than one.
++        /// </summary>
++        private static nint FindCallWithStackAddressInSecondArgument(nint function)
++        {
++            var decoder = XrefScanner.DecoderForAddress(function);
++            nint found = 0;
++            var secondArgumentIsStackAddress = false;
++            while (true)
++            {
++                decoder.Decode(out var instruction);
++                if (decoder.LastError == DecoderError.NoMoreBytes || instruction.Mnemonic == Mnemonic.Int3 ||
++                    instruction.FlowControl == FlowControl.Return)
++                    break;
++
++                if (instruction.FlowControl == FlowControl.Call)
++                {
++                    if (secondArgumentIsStackAddress && instruction.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64)
++                    {
++                        if (found != 0)
++                            return 0;
++                        found = (nint)instruction.NearBranchTarget;
++                    }
++                    secondArgumentIsStackAddress = false;
++                }
++                else if (instruction.Mnemonic == Mnemonic.Lea && instruction.Op0Register == Register.RSI)
++                {
++                    secondArgumentIsStackAddress = instruction.MemoryBase is Register.RSP or Register.RBP;
++                }
++                else if (instruction.Mnemonic == Mnemonic.Mov && instruction.Op0Register == Register.RSI &&
++                         instruction.Op1Kind == OpKind.Register && instruction.Op1Register is Register.RSP or Register.RBP)
++                {
++                    // Some clang builds (seen on Linux, Unity 6000.0) pass the address of the slot at [rsp] as "mov rsi, rsp".
++                    secondArgumentIsStackAddress = true;
++                }
++                else if (instruction.FlowControl != FlowControl.Next ||
++                         (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == Register.RSI))
++                {
++                    secondArgumentIsStackAddress = false;
++                }
++            }
++            return found;
++        }
++
+         public override IntPtr FindTargetMethod()
+         {
+             // NOTE: In some cases this pointer will be MetadataCache::GetFieldDefaultValueForField due to Field::GetDefaultFieldValue being
+diff --git a/Il2CppInterop.Runtime/Injection/Hooks/MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook.cs b/Il2CppInterop.Runtime/Injection/Hooks/MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook.cs
+index 943a9ad..d3a9ba8 100644
+--- a/Il2CppInterop.Runtime/Injection/Hooks/MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook.cs
++++ b/Il2CppInterop.Runtime/Injection/Hooks/MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook.cs
+@@ -30,6 +30,21 @@ namespace Il2CppInterop.Runtime.Injection.Hooks
+         {
+             IntPtr getTypeInfoFromTypeDefinitionIndex = IntPtr.Zero;
+ 
++            // Unstripped Linux builds keep the symbol, which is far more reliable than walking the code below:
++            // il2cpp_image_get_class is a tail call into this function on some builds, and the xref walk then
++            // follows the PLT stubs of whatever it calls instead.
++            if (!forceICallMethod && InjectorHelpers.Il2CppModule != null)
++            {
++                IntPtr bySymbol = ElfSymbols.FindFunction(InjectorHelpers.Il2CppModule.FileName,
++                    InjectorHelpers.Il2CppModule.BaseAddress, "GetTypeInfoFromTypeDefinitionIndex");
++                if (bySymbol != IntPtr.Zero)
++                {
++                    Logger.Instance.LogTrace("MetadataCache::GetTypeInfoFromTypeDefinitionIndex from the symbol table: 0x{TypeInfoAddress}",
++                        bySymbol.ToInt64().ToString("X2"));
++                    return bySymbol;
++                }
++            }
++
+             // il2cpp_image_get_class is added in 2018.3.0f1
+             if (Il2CppInteropRuntime.Instance.UnityVersion < new Version(2018, 3, 0) || forceICallMethod)
+             {
+@@ -105,8 +120,12 @@ namespace Il2CppInterop.Runtime.Injection.Hooks
+                         // Xref scanner is sometimes confused about getTypeInfoFromHandle so we walk all the thunks until we hit the big method we need
+                         while (XrefScannerLowLevel.JumpTargets(getTypeInfoFromTypeDefinitionIndex).ToArray().Length == 1)
+                         {
+-                            getTypeInfoFromTypeDefinitionIndex = XrefScannerLowLevel.JumpTargets(getTypeInfoFromTypeDefinitionIndex).Single();
++                            var newTarget = XrefScannerLowLevel.JumpTargets(getTypeInfoFromTypeDefinitionIndex).Single();
++                            if (newTarget == getTypeInfoFromTypeDefinitionIndex)
++                                break;
++                            getTypeInfoFromTypeDefinitionIndex = newTarget;
+                         }
++
+                     }
+                 }
+             }
+diff --git a/Il2CppInterop.Runtime/Injection/InjectorHelpers.cs b/Il2CppInterop.Runtime/Injection/InjectorHelpers.cs
+index 9418c06..075e146 100644
+--- a/Il2CppInterop.Runtime/Injection/InjectorHelpers.cs
++++ b/Il2CppInterop.Runtime/Injection/InjectorHelpers.cs
+@@ -76,7 +76,13 @@ namespace Il2CppInterop.Runtime.Injection
+             else
+                 GenericMethodGetMethodHook.ApplyHook();
+             GetTypeInfoFromTypeDefinitionIndexHook.ApplyHook();
+-            GetFieldDefaultValueHook.ApplyHook();
++            // Class::GetDefaultFieldValue has no symbol on some builds (including this 2019.4 Linux one); the
++            // traversal fallback then detours an unrelated address and the game crashes at random. Only the
++            // injected-enum default value override uses this hook, so skip it when the real symbol is missing.
++            if (ElfSymbols.FindFunction(Il2CppModule.FileName, Il2CppModule.BaseAddress, "GetDefaultFieldValue") != IntPtr.Zero)
++                GetFieldDefaultValueHook.ApplyHook();
++            else
++                Logger.Instance.LogTrace("Class::GetDefaultFieldValue not found, skipping its hook");
+             ClassInit ??= FindClassInit();
+             FromIl2CppTypeHook.ApplyHook();
+             FromNameHook.ApplyHook();
+@@ -166,7 +172,12 @@ namespace Il2CppInterop.Runtime.Injection
+         {
+             static nint GetClassInitSubstitute()
+             {
+-                if (TryGetIl2CppExport("mono_class_instance_size", out nint classInit))
++                if (TryGetIl2CppExport(nameof(IL2CPP.il2cpp_runtime_class_init), out nint classInit))
++                {
++                    Logger.Instance.LogTrace("Picked il2cpp_runtime_class_init as a Class::Init substitute");
++                    return classInit;
++                }
++                if (TryGetIl2CppExport("mono_class_instance_size", out classInit))
+                 {
+                     Logger.Instance.LogTrace("Picked mono_class_instance_size as a Class::Init substitute");
+                     return classInit;
+@@ -185,9 +196,17 @@ namespace Il2CppInterop.Runtime.Injection
+                 Logger.Instance.LogTrace("GameAssembly.dll: 0x{Il2CppModuleAddress}", Il2CppModule.BaseAddress.ToInt64().ToString("X2"));
+                 throw new NotSupportedException("Failed to use signature for Class::Init and a substitute cannot be found, please create an issue and report your unity version & game");
+             }
+-            nint pClassInit = s_ClassInitSignatures
+-                .Select(s => MemoryUtils.FindSignatureInModule(Il2CppModule, s))
+-                .FirstOrDefault(p => p != 0);
++            // ELF builds keep the internal C++ symbols, and il2cpp_runtime_class_init is a direct jump to this
++            // one. The signature patterns below are Windows-oriented and never match here, which made the code
++            // fall back to il2cpp_class_has_references: it never initializes the class, so injected classes stay
++            // half-set up and the game crashes at random later on.
++            nint pClassInit = ElfSymbols.FindFunction(Il2CppModule.FileName, Il2CppModule.BaseAddress, "vm7Runtime9ClassInit");
++            if (pClassInit != 0)
++                Logger.Instance.LogTrace("Class::Init from the symbol table: 0x{PClassInitAddress}", pClassInit.ToString("X2"));
++            else
++                pClassInit = s_ClassInitSignatures
++                    .Select(s => MemoryUtils.FindSignatureInModule(Il2CppModule, s))
++                    .FirstOrDefault(p => p != 0);
+ 
+             if (pClassInit == 0)
+             {
